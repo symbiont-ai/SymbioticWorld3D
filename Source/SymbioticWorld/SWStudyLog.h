@@ -22,7 +22,8 @@ class ASWAgent;
 //                   within each Leviathan's sense radius, cumulative kills by cause, danger-bit
 //                   rates and population means of the inherited extras. The functional response (H1)
 //                   is kills per window against prey in the hunted water.
-//   leviathans.csv  every StudyLogInterval s, one row per Leviathan: position, hunting, ready.
+//   leviathans.csv  every StudyLogInterval s, one row per Leviathan: position, hunting, ready, energy.
+//   leviathan_events.csv  hungry predator only: one row per Leviathan birth or starvation.
 //   lifetimes.csv   one row per death of any cause: genome (with lambda and the 32 innate priors),
 //                   the full 12 x 8 Q table at birth and at death, and the visit counts. H4/H5.
 //   study_settings.csv  key,value: the settings that define the run's arm, written once at start, so
@@ -56,6 +57,11 @@ struct FSWChannelRow
 	float MeanLambda = 0.f;
 	float MeanPriorFlee[SW_NUM_PERCEPT_BLOCKS] = { 0.f, 0.f, 0.f, 0.f };     // innate prior of flee per block
 	float MeanPriorForage[SW_NUM_PERCEPT_BLOCKS] = { 0.f, 0.f, 0.f, 0.f };   // innate prior of forage per block
+	int32 NLeviathans = 0;              // living Leviathans (changes with the hungry predator)
+	float MeanLeviathanEnergy = 0.f;
+	int32 DeathsThirst = 0;             // cumulative
+	float MeanHydration = 0.f;
+	int32 ShelteredInHunted = 0;        // in the hunted water but under Tecton reed beds
 };
 
 class FSWStudyLogger
@@ -63,15 +69,17 @@ class FSWStudyLogger
 public:
 	void Open(const FString& Directory, const FString& RunId, int32 Seed, ESWLearningMode Mode);
 	// study_settings.csv; call once after Open.
-	void WriteSettings(const FSWRunSettings& S, int32 NumContexts, int32 NumBanditActions);
+	void WriteSettings(const FSWRunSettings& S, int32 NumContexts, uint32 BanditActionMask);
 	void Close();
 	bool IsOpen() const { return bOpen; }
 
-	void LogExposure(float SimTime, const ASWAgent& A, bool bInHunted, const FSWGroupInfo& G, float NearestLeviathan, bool bDangerTrue);
+	void LogExposure(float SimTime, const ASWAgent& A, bool bInHunted, const FSWGroupInfo& G, float NearestLeviathan, bool bDangerTrue, bool bSheltered);
 	void LogKill(float SimTime, const ASWAgent& A, const TCHAR* Cause, int32 Killer, bool bInHunted, const FSWGroupInfo& G,
-	             float NearestLeviathan, int32 NInWater, int32 NHuntedEligible);
+	             float NearestLeviathan, int32 NInWater, int32 NHuntedEligible, bool bSheltered);
 	void LogChannel(float SimTime, const FSWChannelRow& R);
-	void LogLeviathan(float SimTime, int32 Index, const FVector& Loc, bool bHunting, bool bReady, int32 Kills);
+	void LogLeviathan(float SimTime, int32 Index, const FVector& Loc, bool bHunting, bool bReady, int32 Kills, float Energy);
+	// Hungry predator: Event = "birth" (Parent = the parent's index) or "starved" (Parent = -1); NAfter = Leviathans after it.
+	void LogLeviathanEvent(float SimTime, int32 Index, const TCHAR* Event, int32 Parent, int32 NAfter);
 	void LogLifetime(float SimTime, const ASWAgent& A, const TCHAR* Cause);
 
 	void Flush();
@@ -82,7 +90,7 @@ private:
 	int32 Seed = 0;
 	ESWLearningMode Mode = ESWLearningMode::LearningEvolution;
 	FString Directory;
-	FString ExposurePath, KillsPath, ChannelPath, LeviathansPath, LifetimesPath;
+	FString ExposurePath, KillsPath, ChannelPath, LeviathansPath, LifetimesPath, EventsPath;
 	TArray<FString> ExposureBuf, KillsBuf, ChannelBuf, LeviathansBuf, LifetimesBuf;
 
 	void Append(const FString& Path, TArray<FString>& Buf);

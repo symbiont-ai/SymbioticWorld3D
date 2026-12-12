@@ -65,6 +65,11 @@ public:
 	float GetTravelX() const { return TravelX; }
 	float GetStrikeTimer() const { return StrikeTimer; }   // logical s until it can strike again (predator study logs)
 	int32 GetIndex() const { return Index; }
+	// Hungry predator (Settings.bLeviathanEnergy); the manager does the bookkeeping.
+	float GetEnergy() const { return Energy; }
+	void SetEnergy(float E) { Energy = E; }
+	// A Leviathan born during the run starts where its parent is (Init alone places it by index).
+	void PlaceAt(float InTravelX, float InDirection);
 
 protected:
 	// Root = simulation truth, moved once per logical substep. Body rides it with an absolute
@@ -77,6 +82,7 @@ protected:
 
 	int32 Index = 0;
 	int32 Kills = 0;
+	float Energy = 0.f;         // hungry predator only
 	float TravelX = 0.f;        // position along the channel's X axis
 	float Direction = 1.f;      // +1 travelling up +X, -1 down
 	float StrikeTimer = 0.f;    // logical s until the next strike is possible

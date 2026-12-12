@@ -12,16 +12,15 @@ FSWContextualBandit::FSWContextualBandit()
 	}
 }
 
-void FSWContextualBandit::InitRandom(FRandomStream& Rng, float QInitMax, int32 NumContexts, int32 NumActions)
+void FSWContextualBandit::InitRandom(FRandomStream& Rng, float QInitMax, int32 NumContexts, uint32 ActionMask)
 {
 	NumContexts = FMath::Clamp(NumContexts, 1, SW_MAX_CONTEXTS);
-	NumActions = FMath::Clamp(NumActions, 1, SW_NUM_BANDIT_ACTIONS);
 	for (int32 C = 0; C < SW_MAX_CONTEXTS; ++C)
 	{
 		for (int32 A = 0; A < SW_NUM_BANDIT_ACTIONS; ++A)
 		{
 			// Context-major, active cells only: the default 3 x 7 draws are unchanged in number and order.
-			Q[C][A] = (C < NumContexts && A < NumActions) ? Rng.FRandRange(0.f, QInitMax) : 0.f;
+			Q[C][A] = (C < NumContexts && (ActionMask & (1u << A))) ? Rng.FRandRange(0.f, QInitMax) : 0.f;
 			Visits[C][A] = 0;
 		}
 	}
@@ -49,7 +48,7 @@ ESWAction FSWContextualBandit::Select(int32 Context, uint32 FeasibleMask, float 
 	Context = FMath::Clamp(Context, 0, SW_MAX_CONTEXTS - 1);
 	bOutExplored = false;
 
-	// Collect feasible actions. Flee (index 7) is only ever feasible with Settings.bFleeAction, so
+	// Collect feasible actions. Flee and Drink are only ever feasible with their settings on, so
 	// with the default settings this list, and every draw below, is what it always was.
 	int32 Feasible[SW_NUM_BANDIT_ACTIONS];
 	int32 N = 0;

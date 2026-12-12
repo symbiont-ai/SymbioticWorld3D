@@ -39,6 +39,9 @@ enum class ESWAction : uint8
 	// Leviathan when already ashore. Feasible ONLY when Settings.bFleeAction is on, so with the
 	// default settings it is never chosen, never drawn for and never logged.
 	Flee    UMETA(DisplayName = "Flee"),
+	// Predator study, thirst (Settings.bThirst): walk to the main channel and drink. Feasible only with
+	// thirst on and hydration below Settings.DrinkBelow; never chosen, drawn for or logged otherwise.
+	Drink   UMETA(DisplayName = "Drink"),
 	COUNT   UMETA(Hidden)
 };
 
@@ -46,9 +49,11 @@ enum class ESWAction : uint8
 // the per-agent Q columns of agents.csv and the HUD bars. Flee is deliberately outside it, so the
 // protocol and every existing log schema are unchanged by the predator study.
 constexpr int32 SW_NUM_ACTIONS = 7;
-// Every action the built-in bandit can hold a value for: the base set plus Flee.
+// Every action the built-in bandit can hold a value for: the base set plus Flee and Drink.
 constexpr int32 SW_NUM_BANDIT_ACTIONS = static_cast<int32>(ESWAction::COUNT);
-static_assert(SW_NUM_BANDIT_ACTIONS == SW_NUM_ACTIONS + 1, "Flee must be the only action outside the base set");
+static_assert(SW_NUM_BANDIT_ACTIONS == SW_NUM_ACTIONS + 2, "Flee and Drink must be the only actions outside the base set");
+// Bit i set = action i is part of this run's bandit table. The base set alone by default.
+constexpr uint32 SW_BASE_ACTION_MASK = (1u << SW_NUM_ACTIONS) - 1u;
 
 // Context for the bandit: coarse energy state. Three bins is the smallest
 // context that lets an agent represent "forage when low, rest when high".
@@ -144,6 +149,7 @@ inline const TCHAR* SWActionName(ESWAction A)
 	case ESWAction::Rest:    return TEXT("rest");
 	case ESWAction::Modify:  return TEXT("modify");
 	case ESWAction::Flee:    return TEXT("flee");
+	case ESWAction::Drink:   return TEXT("drink");
 	default:                 return TEXT("?");
 	}
 }
@@ -223,8 +229,8 @@ struct FSWGenome
 
 	// Predator study: mutate the extra genes of the active inheritance arm, AFTER Mutated() and only
 	// when that arm is on, so runs without it draw exactly what they always drew. Lamarckian mutates
-	// Lambda; Baldwin mutates InnatePrior over the first NumBlocks blocks and NumActions actions.
-	void MutateExtras(FRandomStream& Rng, ESWInheritanceMode Mode, float LambdaSigma, float PriorSigma, int32 NumBlocks, int32 NumActions);
+	// Lambda; Baldwin mutates InnatePrior over the first NumBlocks blocks and the actions in ActionMask.
+	void MutateExtras(FRandomStream& Rng, ESWInheritanceMode Mode, float LambdaSigma, float PriorSigma, int32 NumBlocks, uint32 ActionMask);
 };
 
 // Per-species fixed parameters (NOT evolved).
@@ -724,6 +730,49 @@ struct FSWRunSettings
 	UPROPERTY(EditAnywhere) ESWInheritanceMode InheritanceMode = ESWInheritanceMode::None;
 	UPROPERTY(EditAnywhere) float LambdaSigma = 0.03f;
 	UPROPERTY(EditAnywhere) float InnatePriorSigma = 0.03f;
+	//
+	// Hungry predator. Each Leviathan carries energy: it burns LeviathanBurn per logical s (plus
+	// LeviathanChaseBurn while hunting) and gains LeviathanKillGain per kill. At LeviathanMaxEnergy it
+	// breeds - a new Leviathan appears beside it and the parent keeps half its energy - up to
+	// MaxLeviathans; at 0 it starves and is removed, except that the last MinLeviathans never are. With
+	// the defaults a Leviathan breeds after about 15 kills at a steady 10 a minute (net gain ~ 6 per kill
+	// minus ~0.5 per s burned), and starves 1.5-3 minutes after its last kill (a drought with
+	// bLeviathanPauseInDrought starves them too). No draw: a new
+	// animal places itself from its own visual stream, as at spawn.
+	UPROPERTY(EditAnywhere) bool bLeviathanEnergy = false;
+	UPROPERTY(EditAnywhere) float LeviathanMaxEnergy = 100.f;
+	UPROPERTY(EditAnywhere) float LeviathanStartEnergy = 60.f;
+	UPROPERTY(EditAnywhere) float LeviathanBurn = 0.33f;          // per logical s, always
+	UPROPERTY(EditAnywhere) float LeviathanChaseBurn = 0.33f;     // extra per logical s while hunting
+	UPROPERTY(EditAnywhere) float LeviathanKillGain = 6.f;        // energy per kill
+	UPROPERTY(EditAnywhere) int32 MaxLeviathans = 4;
+	// The last MinLeviathans never starve (they wait at 0 energy). 0 lets the predator go extinct: once the
+	// last one starves the river stays empty for the rest of the run.
+	UPROPERTY(EditAnywhere) int32 MinLeviathans = 1;
+	// Drought torpor: while a drought is on, both burns are multiplied by this (dormancy, as crocodiles
+	// in a dry season). 1 = no torpor (the default); 0.2 = a fifth of the usual burn.
+	UPROPERTY(EditAnywhere) float LeviathanDroughtBurnScale = 1.f;
+	//
+	// Thirst. Every organism carries hydration (0..MaxHydration), losing ThirstRate per logical s. It
+	// refills at DrinkRate per s while standing in any water (main channel or side stream), whatever it
+	// is doing. The drink action (feasible below DrinkBelow x MaxHydration) walks to the main channel's
+	// water and stands there. At 0 hydration it dies (cause thirst; not in mode N, like starvation). The
+	// reward gains WeightHydration x dHydration / RewardScale, so drinking is learnable. Forces risk:
+	// the safe side streams quench thirst too, but only an organism that finds them gets to use them.
+	UPROPERTY(EditAnywhere) bool bThirst = false;
+	UPROPERTY(EditAnywhere) float MaxHydration = 100.f;
+	UPROPERTY(EditAnywhere) float ThirstRate = 0.8f;              // per logical s: full to empty in 125 s
+	UPROPERTY(EditAnywhere) float DrinkRate = 15.f;               // per logical s in the water
+	UPROPERTY(EditAnywhere) float DrinkBelow = 0.6f;              // drink feasible below this share of MaxHydration
+	UPROPERTY(EditAnywhere) float WeightHydration = 1.0f;
+	//
+	// Tecton reed beds. Soil work (Trace Y) shelters the water beside it: an organism in the water whose
+	// strongest Trace Y within FordRadius is at least FordCoverMin is invisible to the Leviathan - not
+	// hunted and not struck. One species' engineering protects the other from the predator. The culler
+	// ignores cover (it is random mortality). Needs bTraceFields.
+	UPROPERTY(EditAnywhere) bool bTectonFords = false;
+	UPROPERTY(EditAnywhere) float FordRadius = 400.f;             // uu
+	UPROPERTY(EditAnywhere) float FordCoverMin = 0.25f;           // Trace Y level that shelters
 	//
 	// Study logs: exposure.csv, kills.csv, channel.csv, lifetimes.csv and leviathans.csv next to the
 	// usual files (columns in docs/PREDATOR_STUDY.md). Pure observation: no draw, no state change.

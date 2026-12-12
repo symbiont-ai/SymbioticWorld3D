@@ -9,8 +9,8 @@
 // Exactly what it says: a tabular contextual bandit.
 //   context  c  ∈ {0,1,2}          (energy bin; up to 12 values with the predator
 //                                    study's perception ladder, see SW_MAX_CONTEXTS)
-//   actions  a  ∈ ESWAction        (7, or 8 with Settings.bFleeAction; a subset is
-//                                    feasible per step)
+//   actions  a  ∈ ESWAction        (7, plus flee and drink with the predator study;
+//                                    a subset is feasible per step)
 //   value    Q[c][a]
 //   policy   epsilon-greedy over FEASIBLE actions only
 //   update   Q[c][a] <- Q[c][a] + alpha * (r - Q[c][a])
@@ -27,10 +27,10 @@ struct FSWContextualBandit
 
 	FSWContextualBandit();
 
-	// Uniform(0, QInitMax) per ACTIVE cell (the first NumContexts contexts x NumActions actions),
+	// Uniform(0, QInitMax) per ACTIVE cell (the first NumContexts contexts x the actions in ActionMask),
 	// drawn context-major from the run's seeded stream; every other cell is 0. With the defaults
-	// (3 x 7) this draws exactly the 21 values, in the same order, that it always drew.
-	void InitRandom(FRandomStream& Rng, float QInitMax, int32 NumContexts = SW_NUM_ENERGY_BINS, int32 NumActions = SW_NUM_ACTIONS);
+	// (3 contexts, the 7 base actions) this draws exactly the 21 values, in the same order, it always drew.
+	void InitRandom(FRandomStream& Rng, float QInitMax, int32 NumContexts = SW_NUM_ENERGY_BINS, uint32 ActionMask = SW_BASE_ACTION_MASK);
 
 	// Returns the chosen action. FeasibleMask bit i set => action i is allowed.
 	// If no action is feasible, Rest is returned (Rest is always feasible by

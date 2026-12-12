@@ -93,8 +93,8 @@ void ASWAgent::Init(ASWWorldManager* InManager, ESWSpecies InSpecies, const FSWS
 	// Active cells only (3 contexts x 7 actions by default, so the draws are what they always were);
 	// the predator study's perception ladder and flee action widen the table (DESIGN.md §1).
 	const int32 NumContexts = Manager->GetNumContexts();
-	const int32 NumActions = Manager->GetNumBanditActions();
-	Bandit.InitRandom(Manager->GetRng(), Manager->GetSettings().QInitMax, NumContexts, NumActions);
+	const uint32 ActionMask = Manager->GetBanditActionMask();
+	Bandit.InitRandom(Manager->GetRng(), Manager->GetSettings().QInitMax, NumContexts, ActionMask);
 	// Predator study: inherited initial values (Settings.InheritanceMode; none by default). No draw here:
 	// the extra genes were drawn when the genome was made (FSWGenome::MutateExtras).
 	switch (Manager->GetSettings().InheritanceMode)
@@ -102,8 +102,8 @@ void ASWAgent::Init(ASWWorldManager* InManager, ESWSpecies InSpecies, const FSWS
 	case ESWInheritanceMode::Baldwin:
 		// Innate priors: genes, never copied from anyone's learning.
 		for (int32 C = 0; C < NumContexts; ++C)
-			for (int32 A = 0; A < NumActions; ++A)
-				Bandit.Q[C][A] += Genome.InnatePrior[C / SW_NUM_ENERGY_BINS][A];
+			for (int32 A = 0; A < SW_NUM_BANDIT_ACTIONS; ++A)
+				if (ActionMask & (1u << A)) Bandit.Q[C][A] += Genome.InnatePrior[C / SW_NUM_ENERGY_BINS][A];
 		break;
 	case ESWInheritanceMode::Lamarckian:
 		// The parent's CURRENT values (its lifetime of learning so far), weighted by the child's lambda.
@@ -112,14 +112,17 @@ void ASWAgent::Init(ASWWorldManager* InManager, ESWSpecies InSpecies, const FSWS
 			const float L = Genome.Lambda;
 			const FSWContextualBandit& PB = InParent->GetBandit();
 			for (int32 C = 0; C < NumContexts; ++C)
-				for (int32 A = 0; A < NumActions; ++A)
-					Bandit.Q[C][A] = L * PB.Q[C][A] + (1.f - L) * Bandit.Q[C][A];
+				for (int32 A = 0; A < SW_NUM_BANDIT_ACTIONS; ++A)
+					if (ActionMask & (1u << A)) Bandit.Q[C][A] = L * PB.Q[C][A] + (1.f - L) * Bandit.Q[C][A];
 		}
 		break;
 	default:
 		break;
 	}
 	InitialBandit = Bandit;
+	// Thirst (predator study): every organism starts fully watered.
+	Hydration = HydrationAtDecision = Manager->GetSettings().MaxHydration;
+	bDiedOfThirst = false;
 
 	CurrentAction = ESWAction::Rest;
 	CurrentContext = 0;
@@ -475,6 +478,25 @@ bool ASWAgent::Step(float Dt)
 	// Death rules. In the neutral control starvation is disabled so that
 	// selection is removed entirely (see ESWLearningMode::NeutralControl).
 	const bool bNeutral = Manager->GetSettings().Mode == ESWLearningMode::NeutralControl;
+
+	// Thirst (predator study, Settings.bThirst): hydration drains, any water refills it, and in every
+	// mode but N an organism that runs dry dies. Nothing here runs, or draws, with thirst off.
+	if (Manager->GetSettings().bThirst)
+	{
+		const FSWRunSettings& TS = Manager->GetSettings();
+		const FVector HereLoc = GetActorLocation();
+		const bool bWetHere = SWProc::TerrainHeight(Manager->GetLook(), HereLoc.X, HereLoc.Y) <= Manager->GetLook().WaterLevel;
+		Hydration -= TS.ThirstRate * Dt;
+		if (bWetHere) Hydration += TS.DrinkRate * Dt;
+		Hydration = FMath::Clamp(Hydration, 0.f, TS.MaxHydration);
+		if (bNeutral) Hydration = FMath::Max(Hydration, 0.5f);
+		else if (Hydration <= 0.f)
+		{
+			bDiedOfThirst = true;
+			bAlive = false;
+			return false;
+		}
+	}
 	if (bNeutral)
 	{
 		Energy = FMath::Max(Energy, 0.5f);
@@ -512,6 +534,11 @@ void ASWAgent::Decide()
 	{
 		const float DEnergy = (Energy - EnergyAtDecision) / FMath::Max(S.RewardScale, 1e-3f);
 		LastReward = S.WeightEnergy * DEnergy + S.WeightNovelty * NoveltyThisInterval + S.WeightInteraction * InteractionThisInterval;
+		if (S.bThirst)
+		{
+			// Predator study: drinking is rewarded through the change in hydration, like eating through energy.
+			LastReward += S.WeightHydration * (Hydration - HydrationAtDecision) / FMath::Max(S.RewardScale, 1e-3f);
+		}
 		Bandit.Update(CurrentContext, CurrentAction, LastReward, EffectiveAlpha());
 		LastRewardContext = CurrentContext;
 		bLastRewardValid = true;
@@ -526,6 +553,7 @@ void ASWAgent::Decide()
 	// 2) Sense, gate.
 	PrepareDecision();
 	EnergyAtDecision = Energy;
+	HydrationAtDecision = Hydration;
 	bHasPendingUpdate = true;
 	DecisionCount++;
 
@@ -622,6 +650,14 @@ uint32 ASWAgent::BuildFeasibleMask() const
 	if (Manager->GetSettings().bFleeAction && (!Percept.bOnLand || Percept.bDangerPerceived))
 	{
 		Mask |= FSWContextualBandit::Bit(ESWAction::Flee);
+	}
+	// Drink (predator study, Settings.bThirst): only when thirsty enough.
+	{
+		const FSWRunSettings& TS = Manager->GetSettings();
+		if (TS.bThirst && Hydration < TS.DrinkBelow * TS.MaxHydration)
+		{
+			Mask |= FSWContextualBandit::Bit(ESWAction::Drink);
+		}
 	}
 	// Signal: only meaningful if there is something to signal about and someone to hear it.
 	if (Species == ESWSpecies::Lumen && Percept.bResourceKnown && Percept.SameSpeciesInRange > 0)
@@ -720,6 +756,20 @@ void ASWAgent::ApplyAction(float Dt)
 		MoveAlong(FleeDirection(), Dt);
 		Burn += Params.MoveBurn;
 		break;
+
+	case ESWAction::Drink:
+	{
+		// Walk straight across the valley to the main channel and stand in it; the water itself does the
+		// drinking (Step). The side streams quench thirst too, but this action does not know where they are.
+		const FSWLookSettings& DL = Manager->GetLook();
+		const FVector Here = GetActorLocation();
+		if (SWProc::TerrainHeight(DL, Here.X, Here.Y) > DL.WaterLevel)
+		{
+			MoveToward(FVector(Here.X, SWProc::RiverCenterY(DL, Here.X), Here.Z), Dt);
+			Burn += Params.MoveBurn;
+		}
+		break;
+	}
 
 	case ESWAction::Signal:
 		Burn += Params.SignalBurn;

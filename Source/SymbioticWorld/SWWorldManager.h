@@ -127,7 +127,15 @@ public:
 	// actions by Settings.bFleeAction. The defaults (3 x 7) are the table every run has always had.
 	int32 GetNumContexts() const;
 	int32 GetNumPerceptBlocks() const { return GetNumContexts() / SW_NUM_ENERGY_BINS; }
-	int32 GetNumBanditActions() const { return Settings.bFleeAction ? SW_NUM_BANDIT_ACTIONS : SW_NUM_ACTIONS; }
+	uint32 GetBanditActionMask() const
+	{
+		return SW_BASE_ACTION_MASK
+			| (Settings.bFleeAction ? (1u << static_cast<uint32>(ESWAction::Flee)) : 0u)
+			| (Settings.bThirst ? (1u << static_cast<uint32>(ESWAction::Drink)) : 0u);
+	}
+	int32 GetNumBanditActions() const { return FMath::CountBits(GetBanditActionMask()); }
+	// Tecton reed beds (Settings.bTectonFords): Trace Y within FordRadius at least FordCoverMin. False when off.
+	bool IsSheltered(const FVector& Loc) const;
 	// energy bin + 3 * in_water + 6 * danger, by Settings.PerceptionLevel; sets P.bDangerPerceived. The only
 	// draw is the null-bit control's coin (Settings.bDangerNullBit), from NullBitRng, never from Rng.
 	int32 ComputeContext(FSWPercept& P);
@@ -236,7 +244,12 @@ protected:
 	float NextCullAt = -1.f;        // on CullClock; -1 = not scheduled yet
 	int32 CullDebt = 0;             // scheduled kills that found nobody eligible yet (bCullCarryOver)
 	int32 DeathsCull = 0;
+	int32 DeathsThirst = 0;
+	int32 NextLeviathanIndex = 0;   // visual identity of Leviathans born during the run (hungry predator)
 	float StudyLogTimer = 0.f;
+	// Hungry predator (Settings.bLeviathanEnergy): energy bookkeeping, breeding and starvation after the strikes.
+	// KillsBy[i] = kills by Leviathans[i] this substep.
+	void LeviathanLifecycle(float Dt, const TArray<int32>& KillsBy);
 	FSWTraceField TraceX, TraceY;
 	TArray<int32> PopHistory;   // total population sampled every RecomputeStats (0.5 s), last 60 samples
 

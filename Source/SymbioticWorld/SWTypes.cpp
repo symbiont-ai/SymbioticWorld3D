@@ -23,7 +23,7 @@ FSWGenome FSWGenome::Mutated(FRandomStream& Rng, float Sigma) const
 	return Child;
 }
 
-void FSWGenome::MutateExtras(FRandomStream& Rng, ESWInheritanceMode Mode, float LambdaSigma, float PriorSigma, int32 NumBlocks, int32 NumActions)
+void FSWGenome::MutateExtras(FRandomStream& Rng, ESWInheritanceMode Mode, float LambdaSigma, float PriorSigma, int32 NumBlocks, uint32 ActionMask)
 {
 	// Called only when an inheritance arm is on (see ASWWorldManager::MakeChildGenome), so a run with
 	// InheritanceMode None never reaches these draws and its stream is exactly what it always was.
@@ -34,11 +34,11 @@ void FSWGenome::MutateExtras(FRandomStream& Rng, ESWInheritanceMode Mode, float 
 	else if (Mode == ESWInheritanceMode::Baldwin)
 	{
 		NumBlocks = FMath::Clamp(NumBlocks, 1, SW_NUM_PERCEPT_BLOCKS);
-		NumActions = FMath::Clamp(NumActions, 1, SW_NUM_BANDIT_ACTIONS);
 		for (int32 B = 0; B < NumBlocks; ++B)
 		{
-			for (int32 A = 0; A < NumActions; ++A)
+			for (int32 A = 0; A < SW_NUM_BANDIT_ACTIONS; ++A)
 			{
+				if (!(ActionMask & (1u << A))) continue;
 				InnatePrior[B][A] += PriorSigma * GaussianFromStream(Rng);
 			}
 		}

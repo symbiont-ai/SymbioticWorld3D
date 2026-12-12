@@ -72,6 +72,19 @@ void ASWLeviathan::Init(ASWWorldManager* InManager, int32 InIndex)
 	UpdateVisual(0.f);        // the body carries an absolute transform, so put it on the animal now
 }
 
+void ASWLeviathan::PlaceAt(float InTravelX, float InDirection)
+{
+	if (!Manager) return;
+	const float Limit = FMath::Max(Manager->GetSettings().WorldHalfSize - 250.f, 400.f);
+	TravelX = FMath::Clamp(InTravelX, -Limit, Limit);
+	Direction = InDirection >= 0.f ? 1.f : -1.f;
+	bHeadingSet = false;
+	PlaceAlongChannel(0.f);
+	PrevLocation = GetActorLocation();
+	PrevRotation = GetActorQuat();
+	UpdateVisual(0.f);
+}
+
 void ASWLeviathan::BuildBody()
 {
 	if (!Manager) return;
@@ -229,6 +242,7 @@ void ASWLeviathan::Step(float Dt, TArray<ASWAgent*>& OutVictims)
 			if (S.LeviathanTarget == ESWLeviathanTarget::Tecton && A->GetSpecies() != ESWSpecies::Tecton) return false;
 			const FVector AL = A->GetActorLocation();
 			if (!IsInWater(AL)) return false;
+			if (S.bTectonFords && Manager->IsSheltered(AL)) return false;   // reed beds hide it (predator study)
 			if (FMath::Abs(AL.Y - SWProc::RiverCenterY(L, AL.X)) > 2.5f * L.RiverWidth) return false;   // not in this channel
 			return FVector::DistSquared2D(Here, AL) < MaxD2;
 		};
@@ -344,6 +358,7 @@ void ASWLeviathan::Step(float Dt, TArray<ASWAgent*>& OutVictims)
 			if (S.LeviathanTarget == ESWLeviathanTarget::Tecton && A->GetSpecies() != ESWSpecies::Tecton) continue;
 			const FVector AL = A->GetActorLocation();
 			if (!IsInWater(AL)) continue;                  // dry ground is safe, and the organism can sense that
+			if (S.bTectonFords && Manager->IsSheltered(AL)) continue;   // sheltered by Tecton reed beds (predator study)
 			const float D2 = FVector::DistSquared2D(Jaw, AL);
 			if (D2 < BestD2) { BestD2 = D2; Best = A; }
 		}

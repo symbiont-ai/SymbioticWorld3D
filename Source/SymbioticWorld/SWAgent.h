@@ -74,6 +74,8 @@ public:
 	ESWAction GetCurrentAction() const { return CurrentAction; }
 	int32 GetCurrentContext() const { return CurrentContext; }   // energy bin + 3 * in_water + 6 * danger (predator study); just the energy bin by default
 	int32 GetCurrentEnergyBin() const { return CurrentContext % SW_NUM_ENERGY_BINS; }
+	float GetHydration() const { return Hydration; }               // predator study, Settings.bThirst
+	bool DiedOfThirst() const { return bDiedOfThirst; }
 	float GetLastReward() const { return LastReward; }
 	bool WasLastExplored() const { return bLastExplored; }
 	int32 GetDecisionCount() const { return DecisionCount; }
@@ -167,6 +169,9 @@ protected:
 
 	// Physiology
 	float Energy = 0.f;
+	float Hydration = 0.f;              // Settings.bThirst only
+	float HydrationAtDecision = 0.f;
+	bool bDiedOfThirst = false;
 	float Age = 0.f;
 	bool bAlive = true;
 

@@ -399,6 +399,8 @@ void ASWWorldManager::StartRun()
 	NextCullAt = -1.f;
 	CullDebt = 0;
 	DeathsCull = 0;
+	DeathsThirst = 0;
+	NextLeviathanIndex = 0;
 	StudyLogTimer = 0.f;
 
 	RunId = FString::Printf(TEXT("%s_seed%d_%s"), *FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S")), Settings.Seed, SWModeName(Settings.Mode));
@@ -408,7 +410,7 @@ void ASWWorldManager::StartRun()
 		if (Settings.bStudyLogs)
 		{
 			Study.Open(Logger.GetDirectory(), RunId, Settings.Seed, Settings.Mode);
-			Study.WriteSettings(Settings, GetNumContexts(), GetNumBanditActions());
+			Study.WriteSettings(Settings, GetNumContexts(), GetBanditActionMask());
 		}
 	}
 
@@ -496,8 +498,10 @@ void ASWWorldManager::SpawnLeviathans()
 		// Init() places the animal on the channel; it draws only from its own visual
 		// stream, so adding or removing leviathans does not shift the simulation RNG.
 		Lv->Init(this, i);
+		if (Settings.bLeviathanEnergy) Lv->SetEnergy(Settings.LeviathanStartEnergy);   // hungry predator (predator study)
 		Leviathans.Add(Lv);
 	}
+	NextLeviathanIndex = Settings.LeviathanCount;
 	if (Leviathans.Num() > 0)
 	{
 		UE_LOG(LogSymbioticWorld, Log, TEXT("Leviathan: %d patrolling the channel (strike radius %.0f uu, cooldown %.1f s)"),
@@ -519,11 +523,90 @@ void ASWWorldManager::LeviathanStep(float Dt)
 		if (IsValid(Lv)) Lv->Step(Dt, Victims);
 		for (int32 k = Before; k < Victims.Num(); ++k) KillerOf.Add(Li);
 	}
+	TArray<int32> KillsBy;
+	KillsBy.Init(0, Leviathans.Num());
 	for (int32 k = 0; k < Victims.Num(); ++k)
 	{
 		// deaths.csv already carries a 'cause' column, so this needs no schema change.
-		ReapAgent(Victims[k], TEXT("predation"), KillerOf.IsValidIndex(k) ? KillerOf[k] : -1, /*bPredation*/ true);
+		const int32 Killer = KillerOf.IsValidIndex(k) ? KillerOf[k] : -1;
+		const int32 Before = Deaths;
+		ReapAgent(Victims[k], TEXT("predation"), Killer, /*bPredation*/ true);
+		if (Deaths > Before && KillsBy.IsValidIndex(Killer)) KillsBy[Killer]++;
 	}
+	if (Settings.bLeviathanEnergy)
+	{
+		LeviathanLifecycle(Dt, KillsBy);
+	}
+}
+
+void ASWWorldManager::LeviathanLifecycle(float Dt, const TArray<int32>& KillsBy)
+{
+	// Hungry predator (docs/PREDATOR_STUDY.md). Energy in from kills, out by burning; breed at the top,
+	// starve at the bottom. Births and deaths are applied after every animal is updated, in index order,
+	// and nothing here draws from any stream, so the run stays reproducible.
+	const float MaxE = FMath::Max(Settings.LeviathanMaxEnergy, 1.f);
+	TArray<int32> Breeders, Starved;
+	for (int32 Li = 0; Li < Leviathans.Num(); ++Li)
+	{
+		ASWLeviathan* Lv = Leviathans[Li];
+		if (!IsValid(Lv)) continue;
+		float E = Lv->GetEnergy();
+		E += Settings.LeviathanKillGain * (KillsBy.IsValidIndex(Li) ? KillsBy[Li] : 0);
+		const float Torpor = bDrought ? FMath::Max(Settings.LeviathanDroughtBurnScale, 0.f) : 1.f;   // drought torpor
+		E -= (Settings.LeviathanBurn + (Lv->IsHunting() ? Settings.LeviathanChaseBurn : 0.f)) * Torpor * Dt;
+		E = FMath::Min(E, MaxE);
+		Lv->SetEnergy(E);
+		if (E >= MaxE) Breeders.Add(Li);
+		else if (E <= 0.f) Starved.Add(Li);
+	}
+	UWorld* World = GetWorld();
+	for (int32 Li : Breeders)
+	{
+		if (!World || Leviathans.Num() >= FMath::Max(Settings.MaxLeviathans, 1)) break;
+		ASWLeviathan* Parent = Leviathans[Li];
+		FActorSpawnParameters SP;
+		SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		ASWLeviathan* Child = World->SpawnActor<ASWLeviathan>(ASWLeviathan::StaticClass(), FTransform::Identity, SP);
+		if (!Child) continue;
+		const int32 ChildIndex = NextLeviathanIndex++;
+		Child->Init(this, ChildIndex);
+		// Beside the parent, heading the other way, so the two do not hunt the same stretch.
+		Child->PlaceAt(Parent->GetTravelX(), -Parent->GetActorForwardVector().X);
+		Parent->SetEnergy(0.5f * MaxE);
+		Child->SetEnergy(0.5f * MaxE);
+		Leviathans.Add(Child);
+		Study.LogLeviathanEvent(SimTime, ChildIndex, TEXT("birth"), Parent->GetIndex(), Leviathans.Num());
+		UE_LOG(LogSymbioticWorld, Log, TEXT("Leviathan %d bred (child %d) at t=%.1f: %d in the river"), Parent->GetIndex(), ChildIndex, SimTime, Leviathans.Num());
+	}
+	// Starvation, highest index first so the remaining indices stay valid; the last MinLeviathans survive at 0
+	// (MinLeviathans 0: the predator can go extinct).
+	for (int32 k = Starved.Num() - 1; k >= 0; --k)
+	{
+		if (Leviathans.Num() <= FMath::Max(Settings.MinLeviathans, 0)) { Leviathans[Starved[k]]->SetEnergy(0.f); continue; }
+		ASWLeviathan* Lv = Leviathans[Starved[k]];
+		Study.LogLeviathanEvent(SimTime, Lv->GetIndex(), TEXT("starved"), -1, Leviathans.Num() - 1);
+		UE_LOG(LogSymbioticWorld, Log, TEXT("Leviathan %d starved at t=%.1f"), Lv->GetIndex(), SimTime);
+		Lv->Destroy();
+		Leviathans.RemoveAt(Starved[k]);
+	}
+}
+
+bool ASWWorldManager::IsSheltered(const FVector& Loc) const
+{
+	if (!Settings.bTectonFords || !Settings.bTraceFields) return false;
+	// Strongest Trace Y at the spot and at 8 points on each of two rings (FordRadius / 2 and FordRadius).
+	float Best = TraceY.Sample(Loc.X, Loc.Y);
+	for (int32 Ring = 1; Ring <= 2; ++Ring)
+	{
+		const float R = Settings.FordRadius * 0.5f * Ring;
+		for (int32 k = 0; k < 8; ++k)
+		{
+			const float Ang = k * (PI / 4.f);
+			Best = FMath::Max(Best, TraceY.Sample(Loc.X + R * FMath::Cos(Ang), Loc.Y + R * FMath::Sin(Ang)));
+			if (Best >= Settings.FordCoverMin) return true;
+		}
+	}
+	return Best >= Settings.FordCoverMin;
 }
 
 void ASWWorldManager::ReapAgent(ASWAgent* V, const TCHAR* Cause, int32 Killer, bool bPredation)
@@ -556,7 +639,7 @@ void ASWWorldManager::ReapAgent(ASWAgent* V, const TCHAR* Cause, int32 Killer, b
 			HuntedEligible++;
 		}
 		Study.LogKill(SimTime, *V, Cause, Killer, IsInHuntedWater(V->GetActorLocation()), ComputeGroup(V, InWater),
-			NearestLeviathanDist(V->GetActorLocation()), InWater.Num(), HuntedEligible);
+			NearestLeviathanDist(V->GetActorLocation()), InWater.Num(), HuntedEligible, IsSheltered(V->GetActorLocation()));
 		Study.LogLifetime(SimTime, *V, Cause);
 	}
 	if (bPredation && Look.bPredationEffects)
@@ -734,13 +817,14 @@ void ASWWorldManager::StudyLogTick(float Dt)
 	for (const ASWAgent* A : InWater)
 	{
 		const float Near = NearestLeviathanDist(A->GetActorLocation());
-		Study.LogExposure(SimTime, *A, IsInHuntedWater(A->GetActorLocation()), ComputeGroup(A, InWater), Near, Near <= Settings.DangerRadius);
+		Study.LogExposure(SimTime, *A, IsInHuntedWater(A->GetActorLocation()), ComputeGroup(A, InWater), Near, Near <= Settings.DangerRadius,
+			IsSheltered(A->GetActorLocation()));
 	}
 
 	FSWChannelRow R;
 	R.bDrought = bDrought;
 	int32 Living = 0, DangerTrue = 0, DangerPerceived = 0, Fleeing = 0;
-	double SumSocial[2] = { 0.0, 0.0 }, SumLambda = 0.0;
+	double SumSocial[2] = { 0.0, 0.0 }, SumLambda = 0.0, SumHydration = 0.0;
 	double SumFlee[SW_NUM_PERCEPT_BLOCKS] = { 0.0, 0.0, 0.0, 0.0 }, SumForage[SW_NUM_PERCEPT_BLOCKS] = { 0.0, 0.0, 0.0, 0.0 };
 	for (const ASWAgent* A : Agents)
 	{
@@ -751,9 +835,11 @@ void ASWWorldManager::StudyLogTick(float Dt)
 		Living++;
 		R.N[Si]++;
 		if (A->IsInWater()) R.InWater[Si]++;
+		SumHydration += A->GetHydration();
 		if (IsInHuntedWater(L))
 		{
 			R.InHunted[Si]++;
+			if (IsSheltered(L)) R.ShelteredInHunted++;
 			const bool bTarget = Settings.LeviathanTarget == ESWLeviathanTarget::Both
 				|| (Settings.LeviathanTarget == ESWLeviathanTarget::Lumen && Si == 0)
 				|| (Settings.LeviathanTarget == ESWLeviathanTarget::Tecton && Si == 1);
@@ -782,10 +868,15 @@ void ASWWorldManager::StudyLogTick(float Dt)
 		if (!IsValid(Lv)) continue;
 		const bool bReady = Lv->GetStrikeTimer() <= 0.f && !(Settings.bLeviathanPauseInDrought && bDrought);
 		if (bReady) R.LeviathansReady++;
-		Study.LogLeviathan(SimTime, Lv->GetIndex(), Lv->GetActorLocation(), Lv->IsHunting(), bReady, Lv->GetKills());
+		R.NLeviathans++;
+		R.MeanLeviathanEnergy += Lv->GetEnergy();
+		Study.LogLeviathan(SimTime, Lv->GetIndex(), Lv->GetActorLocation(), Lv->IsHunting(), bReady, Lv->GetKills(), Lv->GetEnergy());
 	}
 	R.KillsPredation = DeathsPredation;
 	R.KillsCull = DeathsCull;
+	R.DeathsThirst = DeathsThirst;
+	if (R.NLeviathans > 0) R.MeanLeviathanEnergy /= R.NLeviathans;
+	if (Living > 0) R.MeanHydration = float(SumHydration / Living);
 	if (Living > 0)
 	{
 		R.DangerTrueFrac = float(DangerTrue) / Living;
@@ -943,7 +1034,7 @@ FSWGenome ASWWorldManager::MakeFounderGenome()
 	// Predator study: standing variation in the active inheritance arm's extra genes (drawn only when on).
 	if (Settings.InheritanceMode != ESWInheritanceMode::None)
 	{
-		G.MutateExtras(Rng, Settings.InheritanceMode, Settings.FounderSpread, Settings.FounderSpread, GetNumPerceptBlocks(), GetNumBanditActions());
+		G.MutateExtras(Rng, Settings.InheritanceMode, Settings.FounderSpread, Settings.FounderSpread, GetNumPerceptBlocks(), GetBanditActionMask());
 	}
 	return G;
 }
@@ -957,7 +1048,7 @@ FSWGenome ASWWorldManager::MakeChildGenome(const FSWGenome& Parent)
 	FSWGenome G = Parent.Mutated(Rng, Settings.MutationSigma);
 	if (Settings.InheritanceMode != ESWInheritanceMode::None)
 	{
-		G.MutateExtras(Rng, Settings.InheritanceMode, Settings.LambdaSigma, Settings.InnatePriorSigma, GetNumPerceptBlocks(), GetNumBanditActions());
+		G.MutateExtras(Rng, Settings.InheritanceMode, Settings.LambdaSigma, Settings.InnatePriorSigma, GetNumPerceptBlocks(), GetBanditActionMask());
 	}
 	return G;
 }
@@ -1300,8 +1391,10 @@ void ASWWorldManager::StepWorld(float Dt)
 		RiverCrossings[static_cast<int32>(A->GetSpecies())] += A->GetRiverCrossings() - CrossingsBefore;
 		if (bAliveBefore && !bAlive)
 		{
-			const TCHAR* Cause = A->GetEnergy() <= 0.f ? TEXT("starvation") : TEXT("age");
-			if (A->GetEnergy() <= 0.f) DeathsStarvation++;
+			// "thirst" exists only with Settings.bThirst (predator study); otherwise the rule is unchanged.
+			const TCHAR* Cause = A->DiedOfThirst() ? TEXT("thirst") : (A->GetEnergy() <= 0.f ? TEXT("starvation") : TEXT("age"));
+			if (A->DiedOfThirst()) DeathsThirst++;
+			else if (A->GetEnergy() <= 0.f) DeathsStarvation++;
 			Deaths++;
 			Logger.LogDeath(SimTime, *A, Cause);
 			if (Study.IsOpen()) Study.LogLifetime(SimTime, *A, Cause);

@@ -136,7 +136,7 @@ void ASWHUD::DrawHUD()
 		{
 			DrawSelectionMarker(*Sel);
 			DrawInspector(*M, *Sel, RX, RY, RightW);
-			RY += 403.f + 14.f * (M->GetNumBanditActions() - SW_NUM_ACTIONS) + 10.f;   // the inspector's height (one more row with flee)
+			RY += 403.f + 14.f * (M->GetNumBanditActions() - SW_NUM_ACTIONS) + 10.f;   // the inspector's height (a row more each for flee and drink)
 		}
 	}
 	else
@@ -605,8 +605,9 @@ void ASWHUD::DrawInspector(const ASWWorldManager& M, const ASWAgent& A, float X,
 	const FSWContextualBandit& B = A.GetBandit();
 	const FSWContextualBandit& B0 = A.GetInitialBandit();
 
-	// Predator study: one more Q row when the flee action exists (Settings.bFleeAction).
+	// Predator study: one more Q row each for flee and drink when they exist (Settings.bFleeAction / bThirst).
 	const int32 QRows = M.GetNumBanditActions();
+	const uint32 QMask = M.GetBanditActionMask();
 	DrawPanel(X, Y, W, 403.f + 14.f * (QRows - SW_NUM_ACTIONS), ColPanel, &C, 28.f);
 	float y = Y + 8.f;
 	const float x = X + 10.f;
@@ -652,8 +653,9 @@ void ASWHUD::DrawInspector(const ASWWorldManager& M, const ASWAgent& A, float X,
 	const uint32 Mask = A.GetLastFeasibleMask();
 	const ESWAction GreedyNow = B.Greedy(Cur, Mask);
 	auto Tidy = [](float V) { return FMath::Abs(V) < 0.005f ? 0.f : V; };
-	for (int32 Act = 0; Act < QRows; ++Act)
+	for (int32 Act = 0; Act < SW_NUM_BANDIT_ACTIONS; ++Act)
 	{
+		if (!(QMask & (1u << Act))) continue;
 		const ESWAction E = static_cast<ESWAction>(Act);
 		const bool bFeasible = FSWContextualBandit::IsFeasible(Mask, E);
 		FString Row = FString::Printf(TEXT("%s %-9s"), bFeasible ? TEXT(" ") : TEXT("x"), SWActionName(E));

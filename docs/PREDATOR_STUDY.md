@@ -78,9 +78,58 @@ The Baldwin priors are genes: never copied from learning, moved only by mutation
 block is the context without its energy bin: 0 dry, 1 wet, 2 danger, 3 wet + danger. The extra genes
 are drawn only when their arm is on.
 
+### Hungry predator (follow-up: predator-prey cycles)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `bLeviathanEnergy` | 0 | each Leviathan carries energy: it breeds when full and starves when empty |
+| `LeviathanMaxEnergy` / `LeviathanStartEnergy` | 100 / 60 | full tank, and what each animal starts with |
+| `LeviathanBurn` | 0.33 | per logical s, always (from the start level, empty 1.5 to 3 minutes after the last kill) |
+| `LeviathanChaseBurn` | 0.33 | extra per logical s while hunting |
+| `LeviathanKillGain` | 6 | energy per kill: at a steady 10 kills a minute, about 15 kills fill the tank (again after each breeding, from half) |
+| `MaxLeviathans` / `MinLeviathans` | 4 / 1 | cap on the river's predators; the last `MinLeviathans` never starve (0 lets the predator go extinct for the rest of the run) |
+| `LeviathanDroughtBurnScale` | 1 | drought torpor: both burns x this while a drought is on (0.2 = a fifth; 1 = none) |
+
+At full energy a Leviathan breeds: a new one appears beside it, heading the other way, and both keep
+half the tank. At 0 it is removed. With `bLeviathanPauseInDrought` on, a drought means no kills, so
+predators starve and prey recover: the drought drives a predator-prey cycle. `leviathan_events.csv`
+records every birth and starvation. No draw at birth; a new animal patrols with the shared stream
+like any other.
+
+### Thirst (follow-up: forced risk)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `bThirst` | 0 | every organism carries hydration and must drink |
+| `MaxHydration` | 100 | full |
+| `ThirstRate` | 0.8 | lost per logical s (full to empty in 125 s; a Lumen lives 150 s) |
+| `DrinkRate` | 15 | gained per logical s while standing in any water |
+| `DrinkBelow` | 0.6 | the `drink` action (9th) is feasible below this share of full |
+| `WeightHydration` | 1 | reward += this x change in hydration / `RewardScale` |
+
+Drinking happens in any water, including the safe side streams; the `drink` action walks straight to
+the main channel, where the Leviathan hunts. An organism that runs dry dies with cause `thirst` (not in
+mode N, like starvation). Predation stops being optional: every creature must take some risk, and when
+and where to drink becomes worth learning.
+
+### Tecton reed beds (follow-up: symbiosis against the predator)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `bTectonFords` | 0 | Tecton soil work (Trace Y) shelters the water beside it |
+| `FordRadius` | 400 | uu searched around an organism for soil work |
+| `FordCoverMin` | 0.25 | Trace Y level that shelters |
+
+An organism in the water with Trace Y of at least `FordCoverMin` within `FordRadius` is invisible to the
+Leviathan: never hunted, never struck. The culler ignores cover. Needs `bTraceFields` (on by default).
+One species' engineering protects the other: does predation then select for Tecton that work the
+banks, or for Lumen that wade only where Tecton have been?
+
 ### Study logs
 
-`bStudyLogs=1` writes these next to the usual CSVs (observation only, no draw):
+`bStudyLogs=1` writes these next to the usual CSVs (observation only, no draw). `exposure.csv` and
+`kills.csv` also carry `sheltered` and `hydration`; `channel.csv` also carries `n_leviathans`,
+`mean_leviathan_energy`, `deaths_thirst`, `mean_hydration` and `sheltered_in_hunted`.
 
 | File | Rows | Used for |
 |---|---|---|
@@ -88,7 +137,8 @@ are drawn only when their arm is on.
 | `channel.csv` | every `StudyLogInterval` (1 s) | prey in the hunted water (`hunted_eligible`), prey in sense range, cumulative kills by cause, danger-bit rates, flee share, mean social / lambda / innate priors: H1, H3, H5 |
 | `exposure.csv` | every 1 s, per organism in the water | position, group size within `StudyGroupRadius` (800 uu), distance to group centroid, periphery rank, nearest Leviathan, genome, context, action: the per-capita risk denominator for H3 |
 | `kills.csv` | per predation or cull death | the victim's group geometry at death, traits, killer index (-1 = culler): H2 selectivity, H3 selfish herd |
-| `leviathans.csv` | every 1 s, per animal | position, hunting, ready, kills |
+| `leviathans.csv` | every 1 s, per animal | position, hunting, ready, kills, energy |
+| `leviathan_events.csv` | per Leviathan birth or starvation (hungry predator) | index, event, parent, Leviathans after it |
 | `lifetimes.csv` | per death, any cause | genome incl. lambda and 32 priors, full 12 x 8 Q at birth and at death, visit counts: H4, H5 |
 
 Organisms alive at the end of a run have no `lifetimes.csv` row (right-censored).
@@ -128,12 +178,18 @@ Ladder and controls, Leviathan on, inheritance None, mode C:
 `PerceptionLevel=0`, `=1`, `=2` without flee; `=0;bFleeAction=1` (flee, no perception);
 `=2;bFleeAction=1;bDangerNullBit=1;DangerNullBitP=<danger_true_frac>` (null bit).
 
+**Follow-ups** (each its own arm set, after Stage 2): drought x predation with
+`Settings.bLeviathanPauseInDrought=0` against each alone; `bLeviathanEnergy=1` with and without
+droughts (cycles); `bThirst=1` under Stage 1's killer arms (does forced exposure strengthen H3?);
+`bTectonFords=1` against `=0` with the Leviathan on (Tecton `e` and Lumen water use, C vs N).
+
 ## Guardrails
 
 - Nothing counts as selection until mode C separates from mode N across seeds (DESIGN.md §7).
 - The Leviathan and the culler are perturbations, not species: no genome, no learner, no
-  `ESWSpecies` entry.
-- `flee` is an action the bandit learns to value; nothing scripts when it is taken.
+  `ESWSpecies` entry. The hungry Leviathan gains energy and breeds, but still has no genome or learner.
+- `flee` and `drink` are actions the bandit learns to value; nothing scripts when they are taken.
+  Neither is offered to external policy servers, whose protocol keeps its seven actions.
 - Changes to `PerceptionLevel`, `bFleeAction` and `InheritanceMode` mid-run reach only organisms born
   afterwards; set them at launch.
 - Not yet verified in the engine: the build, the byte-identical default runs and every arm above.
