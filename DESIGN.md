@@ -378,6 +378,9 @@ performs that comparison across seeds.
   from the existing `on_land` percept and the `avoid` action. With
   `bLeviathan` false every run is byte-identical to the pre-predator build
   (verified seed 7, 120 s).
+  *Predator study* (2026-12, off by default): a mortality-matched culler, a harmless Leviathan,
+  the perception ladder (`PerceptionLevel`, `flee`), inherited initial values (Lamarckian / Baldwin)
+  and extra study logs. Definitions and run commands: `docs/PREDATOR_STUDY.md`.
 - **Scientist avatars** (Symbiotic Lab field team, contributed 2026-09-06, off by
   default). Not a mechanism: no genome, no learner, no `ESWSpecies` entry, no
   percept field, no trace deposit, no collision, no draw from the seeded stream,

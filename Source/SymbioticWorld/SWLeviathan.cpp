@@ -349,9 +349,15 @@ void ASWLeviathan::Step(float Dt, TArray<ASWAgent*>& OutVictims)
 		}
 		if (Best)
 		{
-			OutVictims.Add(Best);
+			// Predator study (Settings.bLeviathanHarmless): the strike happens - cooldown, lunge, the hunt
+			// dropped - but takes nobody, so the animal moves exactly like a killing one between strikes and
+			// the danger cue keeps its statistics while carrying no risk.
+			if (!S.bLeviathanHarmless)
+			{
+				OutVictims.Add(Best);
+				Kills++;
+			}
 			Prey = nullptr;
-			Kills++;
 			StrikeTimer = S.LeviathanStrikeCooldown;
 			// Lunge: a kill always surfaces the animal, so a predation event is visible.
 			BreachPhase = FMath::Max(BreachPhase, S.LeviathanSurfaceDuration);

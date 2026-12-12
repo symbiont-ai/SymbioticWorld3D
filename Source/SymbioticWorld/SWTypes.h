@@ -35,14 +35,31 @@ enum class ESWAction : uint8
 	Signal  UMETA(DisplayName = "Signal"),
 	Rest    UMETA(DisplayName = "Rest"),
 	Modify  UMETA(DisplayName = "Modify"),
+	// Predator study (docs/PREDATOR_STUDY.md): move toward dry land, or away from the nearest
+	// Leviathan when already ashore. Feasible ONLY when Settings.bFleeAction is on, so with the
+	// default settings it is never chosen, never drawn for and never logged.
+	Flee    UMETA(DisplayName = "Flee"),
 	COUNT   UMETA(Hidden)
 };
 
-constexpr int32 SW_NUM_ACTIONS = static_cast<int32>(ESWAction::COUNT);
+// The BASE action set: the seven actions of the external policy protocol (docs/POLICY_API.md),
+// the per-agent Q columns of agents.csv and the HUD bars. Flee is deliberately outside it, so the
+// protocol and every existing log schema are unchanged by the predator study.
+constexpr int32 SW_NUM_ACTIONS = 7;
+// Every action the built-in bandit can hold a value for: the base set plus Flee.
+constexpr int32 SW_NUM_BANDIT_ACTIONS = static_cast<int32>(ESWAction::COUNT);
+static_assert(SW_NUM_BANDIT_ACTIONS == SW_NUM_ACTIONS + 1, "Flee must be the only action outside the base set");
 
 // Context for the bandit: coarse energy state. Three bins is the smallest
 // context that lets an agent represent "forage when low, rest when high".
 constexpr int32 SW_NUM_ENERGY_BINS = 3;
+
+// Predator study perception ladder (Settings.PerceptionLevel, docs/PREDATOR_STUDY.md). The context
+// is   energy bin + 3 * in_water + 6 * danger,   so it has 3 (level 0, the default), 6 (level 1:
+// + in_water) or 12 (level 2: + danger) values. A "block" is the context without its energy bin
+// (0 dry/safe, 1 wet, 2 danger, 3 wet + danger); the Baldwin arm's innate priors are per block.
+constexpr int32 SW_NUM_PERCEPT_BLOCKS = 4;
+constexpr int32 SW_MAX_CONTEXTS = SW_NUM_ENERGY_BINS * SW_NUM_PERCEPT_BLOCKS;
 
 // Which organisms the leviathan will take. NOT an extension of ESWSpecies — it is a
 // filter on the PREDATOR's targets, so the species enum stays binary and the external
@@ -53,6 +70,33 @@ enum class ESWLeviathanTarget : uint8
 	Both   UMETA(DisplayName = "Both species"),
 	Lumen  UMETA(DisplayName = "Lumen only"),
 	Tecton UMETA(DisplayName = "Tecton only")
+};
+
+// Predator study: mortality-matched random culling (Settings.CullMode, docs/PREDATOR_STUDY.md).
+// The control that separates "the predator" from "organisms dying": an invisible culler removes
+// uniformly random organisms at a set rate, either anywhere in the valley or only among those in
+// the water the Leviathan hunts. Not a species and not a predator body; deaths are logged with
+// cause cull_anywhere / cull_water.
+UENUM(BlueprintType)
+enum class ESWCullMode : uint8
+{
+	Off      UMETA(DisplayName = "Off"),
+	Anywhere UMETA(DisplayName = "Anywhere in the valley"),
+	Water    UMETA(DisplayName = "In the hunted water")
+};
+
+// Predator study: how a newborn's initial action values are inherited (Settings.InheritanceMode).
+//   None        - Uniform(0, QInitMax) per cell, as always (the default; nothing extra is drawn).
+//   Lamarckian  - Q_child = lambda * Q_parent(now) + (1 - lambda) * Uniform init, lambda an
+//                 inherited, mutating gene (FSWGenome::Lambda). The parent's EXPERIENCE is passed on.
+//   Baldwin     - Q_child = Uniform init + InnatePrior[block][action], the priors being inherited,
+//                 mutating genes that are never copied from learning. Only selection can move them.
+UENUM(BlueprintType)
+enum class ESWInheritanceMode : uint8
+{
+	None       UMETA(DisplayName = "None (learned values not inherited)"),
+	Lamarckian UMETA(DisplayName = "Lamarckian (lambda-weighted copy of the parent's Q)"),
+	Baldwin    UMETA(DisplayName = "Baldwin (inherited innate priors)")
 };
 
 // Which resource types the bank cycle moves (Settings.bBankCycle).
@@ -99,6 +143,7 @@ inline const TCHAR* SWActionName(ESWAction A)
 	case ESWAction::Signal:  return TEXT("signal");
 	case ESWAction::Rest:    return TEXT("rest");
 	case ESWAction::Modify:  return TEXT("modify");
+	case ESWAction::Flee:    return TEXT("flee");
 	default:                 return TEXT("?");
 	}
 }
@@ -142,11 +187,22 @@ struct FSWGenome
 	// deposit of a modify decision (deposit = base * e / 0.5) AND its energy
 	// cost (ModifyBurn * e / 0.5), so a stronger effect is not free.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite) float EnvEffect = 0.50f;
+	// Predator study, Lamarckian arm only (Settings.InheritanceMode): the weight of the parent's
+	// current Q table in the child's initial one. Inert, never mutated and never drawn for in any
+	// other mode. Founder value settable with -SWSet "Genome.Lambda=0.1".
+	UPROPERTY(EditAnywhere, BlueprintReadWrite) float Lambda = 0.f;
+	// Predator study, Baldwin arm only: an inherited offset added to the initial value of every
+	// (block, action) cell (SW_NUM_PERCEPT_BLOCKS blocks; see SW_MAX_CONTEXTS). Founders start at 0;
+	// it changes only by mutation, so a rise in InnatePrior[danger][flee] is selection, not copying.
+	// Not reflected (no UPROPERTY): it is copied with the struct like any other member.
+	float InnatePrior[SW_NUM_PERCEPT_BLOCKS][SW_NUM_BANDIT_ACTIONS] = {};
 
 	static constexpr float AlphaMin = 0.0f,  AlphaMax = 0.50f;
 	static constexpr float EpsMin   = 0.01f, EpsMax   = 0.50f;
 	static constexpr float SocMin   = 0.0f,  SocMax   = 1.0f;
 	static constexpr float EnvMin   = 0.05f, EnvMax   = 1.0f;
+	static constexpr float LambdaMin = 0.0f, LambdaMax = 1.0f;
+	static constexpr float PriorMax  = 1.0f;   // |InnatePrior| bound
 
 	void Clamp()
 	{
@@ -154,12 +210,21 @@ struct FSWGenome
 		Epsilon   = FMath::Clamp(Epsilon,   EpsMin,   EpsMax);
 		Social    = FMath::Clamp(Social,    SocMin,   SocMax);
 		EnvEffect = FMath::Clamp(EnvEffect, EnvMin,   EnvMax);
+		Lambda    = FMath::Clamp(Lambda,    LambdaMin, LambdaMax);
+		for (int32 B = 0; B < SW_NUM_PERCEPT_BLOCKS; ++B)
+			for (int32 A = 0; A < SW_NUM_BANDIT_ACTIONS; ++A)
+				InnatePrior[B][A] = FMath::Clamp(InnatePrior[B][A], -PriorMax, PriorMax);
 	}
 	// Multiplier applied to deposits and modify cost; 1.0 at the default e = 0.5.
 	float EnvScale() const { return EnvEffect / 0.5f; }
 
 	// G_child = clamp(G_parent + Normal(0, sigma)), independently per parameter.
 	FSWGenome Mutated(FRandomStream& Rng, float Sigma) const;
+
+	// Predator study: mutate the extra genes of the active inheritance arm, AFTER Mutated() and only
+	// when that arm is on, so runs without it draw exactly what they always drew. Lamarckian mutates
+	// Lambda; Baldwin mutates InnatePrior over the first NumBlocks blocks and NumActions actions.
+	void MutateExtras(FRandomStream& Rng, ESWInheritanceMode Mode, float LambdaSigma, float PriorSigma, int32 NumBlocks, int32 NumActions);
 };
 
 // Per-species fixed parameters (NOT evolved).
@@ -617,6 +682,55 @@ struct FSWRunSettings
 	UPROPERTY(EditAnywhere) float LeviathanSurfaceInterval = 14.f; // logical s between surfacing arcs
 	UPROPERTY(EditAnywhere) float LeviathanSurfaceDuration = 3.5f; // logical s per arc (a kill also triggers one)
 
+	// ---- Predator study (docs/PREDATOR_STUDY.md). Every switch below is OFF by default, and with
+	// all of them off a run draws, decides and logs exactly what it did before they existed. ------
+	//
+	// Mortality-matched culling: an invisible culler removes organisms at CullRatePerMin (logical),
+	// as a Poisson process from its own stream (Seed-derived; the simulation stream is untouched).
+	// Water = only organisms in the water the Leviathan hunts (main channel, same water test as the
+	// strike); Anywhere = any living organism. CullTarget filters species like LeviathanTarget. With
+	// bCullCarryOver a scheduled kill that finds nobody eligible waits until someone is, so the
+	// realised rate tracks the set rate even when the water is often empty. Match the rate to the
+	// Leviathan's realised kill rate with Analysis/predator_study.py match-cull.
+	UPROPERTY(EditAnywhere) ESWCullMode CullMode = ESWCullMode::Off;
+	UPROPERTY(EditAnywhere) float CullRatePerMin = 2.f;
+	UPROPERTY(EditAnywhere) ESWLeviathanTarget CullTarget = ESWLeviathanTarget::Both;
+	UPROPERTY(EditAnywhere) bool bCullCarryOver = true;
+	UPROPERTY(EditAnywhere) bool bCullPauseInDrought = true;     // mirrors bLeviathanPauseInDrought
+	// A Leviathan that patrols, hunts and strikes as usual but takes nobody (the "miss" still starts the
+	// cooldown and drops the hunt, so it moves like a killing one). With bLeviathan and a Water cull it
+	// gives the culled world the same danger cue as the predator world, with the cue carrying no risk:
+	// the control for "learning to flee the predator" in the perception and inheritance arms.
+	UPROPERTY(EditAnywhere) bool bLeviathanHarmless = false;
+	//
+	// Perception ladder. 0 = the bandit's context is the energy bin only (as always); 1 = + whether
+	// the organism stands in the water; 2 = + a danger bit (a Leviathan within DangerRadius,
+	// horizontal). bDangerNullBit replaces the danger bit with a coin flip that is true with
+	// probability DangerNullBitP (own stream): the same table size with no information, the control
+	// for "a bigger table, not the information, did it". Set DangerNullBitP to the real bit's rate
+	// (channel.csv danger_true_frac in the level-2 arm). Changes apply to organisms born afterwards;
+	// set them at launch.
+	UPROPERTY(EditAnywhere) int32 PerceptionLevel = 0;
+	UPROPERTY(EditAnywhere) float DangerRadius = 2400.f;         // uu; = LeviathanSenseRadius by default
+	UPROPERTY(EditAnywhere) bool bDangerNullBit = false;
+	UPROPERTY(EditAnywhere) float DangerNullBitP = 0.1f;
+	// The flee action (ESWAction::Flee), independent of PerceptionLevel so "flee without perception"
+	// is its own arm: feasible when the organism is in the water or its context danger bit is set;
+	// it walks uphill toward dry land (in the water) or away from the nearest Leviathan (ashore), at
+	// the ordinary walking speed and MoveBurn. Not offered to external policy servers.
+	UPROPERTY(EditAnywhere) bool bFleeAction = false;
+	//
+	// Inheritance of initial action values (ESWInheritanceMode). Sigmas are per birth, absolute.
+	UPROPERTY(EditAnywhere) ESWInheritanceMode InheritanceMode = ESWInheritanceMode::None;
+	UPROPERTY(EditAnywhere) float LambdaSigma = 0.03f;
+	UPROPERTY(EditAnywhere) float InnatePriorSigma = 0.03f;
+	//
+	// Study logs: exposure.csv, kills.csv, channel.csv, lifetimes.csv and leviathans.csv next to the
+	// usual files (columns in docs/PREDATOR_STUDY.md). Pure observation: no draw, no state change.
+	UPROPERTY(EditAnywhere) bool bStudyLogs = false;
+	UPROPERTY(EditAnywhere) float StudyLogInterval = 1.0f;       // logical s between exposure/channel rows
+	UPROPERTY(EditAnywhere) float StudyGroupRadius = 800.f;      // uu; "group" = in-water organisms this close (kills.csv)
+
 	UPROPERTY(EditAnywhere) bool bWriteLogs = true;
 	UPROPERTY(EditAnywhere) float AgentLogInterval = 1.0f;   // logical s between per-agent rows
 
@@ -699,6 +813,13 @@ struct FSWPercept
 	FVector TraceXGradientDir = FVector::ZeroVector;
 	bool  bOnLand = true;                               // above water level
 	bool  bPatchInCellNeedsSoil = false;                // Tecton: a patch within ForageRadius (or the trace cell, if larger) below half stock; the name predates the radius rule
+	// Predator study (only computed when Settings.PerceptionLevel >= 2, bFleeAction or bStudyLogs).
+	bool  bDangerTrue = false;                          // a Leviathan within Settings.DangerRadius (horizontal)
+	float NearestLeviathanDist = TNumericLimits<float>::Max();
+	FVector AwayFromLeviathan = FVector::ZeroVector;    // unit vector from the nearest Leviathan to the organism (zero if none)
+	bool  bInHuntedWater = false;                       // in the water AND within the main channel band the Leviathan hunts
+	// Set by the agent when it forms its context (true or null danger bit, whichever the context uses).
+	bool  bDangerPerceived = false;
 
 	int32 EnergyBin() const
 	{

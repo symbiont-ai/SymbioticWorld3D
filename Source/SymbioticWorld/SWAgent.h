@@ -39,8 +39,11 @@ class SYMBIOTICWORLD_API ASWAgent : public AActor
 public:
 	ASWAgent();
 
+	// InParent (optional, births only): the parent whose current Q table a Lamarckian child blends
+	// into its initial values (Settings.InheritanceMode). Ignored in every other mode.
 	void Init(ASWWorldManager* InManager, ESWSpecies InSpecies, const FSWSpeciesParams& InParams,
-	          const FSWGenome& InGenome, int32 InId, int32 InParentId, int32 InGeneration, float InEnergy);
+	          const FSWGenome& InGenome, int32 InId, int32 InParentId, int32 InGeneration, float InEnergy,
+	          const ASWAgent* InParent = nullptr);
 
 	// Advance by Dt logical seconds. Returns false if the agent died this step.
 	bool Step(float Dt);
@@ -69,7 +72,8 @@ public:
 	float GetAge() const { return Age; }
 	bool IsAlive() const { return bAlive; }
 	ESWAction GetCurrentAction() const { return CurrentAction; }
-	int32 GetCurrentContext() const { return CurrentContext; }
+	int32 GetCurrentContext() const { return CurrentContext; }   // energy bin + 3 * in_water + 6 * danger (predator study); just the energy bin by default
+	int32 GetCurrentEnergyBin() const { return CurrentContext % SW_NUM_ENERGY_BINS; }
 	float GetLastReward() const { return LastReward; }
 	bool WasLastExplored() const { return bLastExplored; }
 	int32 GetDecisionCount() const { return DecisionCount; }
@@ -216,6 +220,9 @@ protected:
 	void PrepareDecision();
 	uint32 BuildFeasibleMask() const;
 	void ApplyAction(float Dt);
+	// Predator study: the direction Flee walks this substep (uphill toward dry land in the water,
+	// away from the nearest Leviathan ashore). Pure function of position and percept; no draw.
+	FVector FleeDirection() const;
 	void MoveToward(const FVector& Target, float Dt);
 	void MoveAlong(const FVector& Dir, float Dt);
 	void PlaceAt(FVector Loc, const FVector& Facing);

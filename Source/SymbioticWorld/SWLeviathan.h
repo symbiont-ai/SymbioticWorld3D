@@ -63,6 +63,8 @@ public:
 	bool IsHunting() const { return Prey.IsValid(); }
 	int32 GetKills() const { return Kills; }
 	float GetTravelX() const { return TravelX; }
+	float GetStrikeTimer() const { return StrikeTimer; }   // logical s until it can strike again (predator study logs)
+	int32 GetIndex() const { return Index; }
 
 protected:
 	// Root = simulation truth, moved once per logical substep. Body rides it with an absolute

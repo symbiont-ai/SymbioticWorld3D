@@ -54,7 +54,7 @@ void FSWRunLogger::LogAgent(const ASWAgent& A, float SimTime, bool bDrought,
 {
 	if (!bOpen) return;
 	const FSWGenome& G = A.GetGenome();
-	const int32 Bin = A.GetCurrentContext();
+	const int32 Bin = A.GetCurrentEnergyBin();   // the energy bin, also with the predator study's wider contexts (study logs carry the full context)
 	FString Row = FString::Printf(TEXT("%s,%d,%s,%.2f,%d,%d,%d,%d,%s,%.2f,%.3f,%.4f,%.4f,%.4f,%.4f,%d,%s,%d,%.4f,%d,%.3f,%.3f"),
 		*RunId, Seed, SWModeName(Mode), SimTime, A.GetGeneration(), bDrought ? 1 : 0,
 		A.GetAgentId(), A.GetParentId(), SWSpeciesName(A.GetSpecies()), A.GetAge(), A.GetEnergy(),

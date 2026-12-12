@@ -75,7 +75,8 @@ ASWAgent::ASWAgent()
 }
 
 void ASWAgent::Init(ASWWorldManager* InManager, ESWSpecies InSpecies, const FSWSpeciesParams& InParams,
-                    const FSWGenome& InGenome, int32 InId, int32 InParentId, int32 InGeneration, float InEnergy)
+                    const FSWGenome& InGenome, int32 InId, int32 InParentId, int32 InGeneration, float InEnergy,
+                    const ASWAgent* InParent)
 {
 	Manager = InManager;
 	Species = InSpecies;
@@ -89,7 +90,35 @@ void ASWAgent::Init(ASWWorldManager* InManager, ESWSpecies InSpecies, const FSWS
 	Age = 0.f;
 	bAlive = true;
 
-	Bandit.InitRandom(Manager->GetRng(), Manager->GetSettings().QInitMax);
+	// Active cells only (3 contexts x 7 actions by default, so the draws are what they always were);
+	// the predator study's perception ladder and flee action widen the table (DESIGN.md §1).
+	const int32 NumContexts = Manager->GetNumContexts();
+	const int32 NumActions = Manager->GetNumBanditActions();
+	Bandit.InitRandom(Manager->GetRng(), Manager->GetSettings().QInitMax, NumContexts, NumActions);
+	// Predator study: inherited initial values (Settings.InheritanceMode; none by default). No draw here:
+	// the extra genes were drawn when the genome was made (FSWGenome::MutateExtras).
+	switch (Manager->GetSettings().InheritanceMode)
+	{
+	case ESWInheritanceMode::Baldwin:
+		// Innate priors: genes, never copied from anyone's learning.
+		for (int32 C = 0; C < NumContexts; ++C)
+			for (int32 A = 0; A < NumActions; ++A)
+				Bandit.Q[C][A] += Genome.InnatePrior[C / SW_NUM_ENERGY_BINS][A];
+		break;
+	case ESWInheritanceMode::Lamarckian:
+		// The parent's CURRENT values (its lifetime of learning so far), weighted by the child's lambda.
+		if (InParent)
+		{
+			const float L = Genome.Lambda;
+			const FSWContextualBandit& PB = InParent->GetBandit();
+			for (int32 C = 0; C < NumContexts; ++C)
+				for (int32 A = 0; A < NumActions; ++A)
+					Bandit.Q[C][A] = L * PB.Q[C][A] + (1.f - L) * Bandit.Q[C][A];
+		}
+		break;
+	default:
+		break;
+	}
 	InitialBandit = Bandit;
 
 	CurrentAction = ESWAction::Rest;
@@ -515,7 +544,9 @@ void ASWAgent::Decide()
 void ASWAgent::PrepareDecision()
 {
 	Manager->BuildPercept(this, Percept);
-	CurrentContext = Percept.EnergyBin();
+	// The energy bin alone unless the predator study's perception ladder is on (Settings.PerceptionLevel).
+	// The only draw is the danger null-bit control's coin, from its own stream, never the simulation's.
+	CurrentContext = Manager->ComputeContext(Percept);
 	LastFeasibleMask = BuildFeasibleMask();
 }
 
@@ -584,6 +615,13 @@ uint32 ASWAgent::BuildFeasibleMask() const
 	if (Percept.NearestAnyAgentDist < Params.CrowdRadius)
 	{
 		Mask |= FSWContextualBandit::Bit(ESWAction::Avoid);
+	}
+	// Flee (predator study, Settings.bFleeAction): in the water, or when the context's danger bit is set.
+	// Uses the bit the context uses (the null bit in that control arm), so the mask leaks no information
+	// the context does not carry.
+	if (Manager->GetSettings().bFleeAction && (!Percept.bOnLand || Percept.bDangerPerceived))
+	{
+		Mask |= FSWContextualBandit::Bit(ESWAction::Flee);
 	}
 	// Signal: only meaningful if there is something to signal about and someone to hear it.
 	if (Species == ESWSpecies::Lumen && Percept.bResourceKnown && Percept.SameSpeciesInRange > 0)
@@ -677,6 +715,12 @@ void ASWAgent::ApplyAction(float Dt)
 		Burn += Params.MoveBurn;
 		break;
 
+	case ESWAction::Flee:
+		// Ordinary walking speed and cost: fleeing buys position, not speed.
+		MoveAlong(FleeDirection(), Dt);
+		Burn += Params.MoveBurn;
+		break;
+
 	case ESWAction::Signal:
 		Burn += Params.SignalBurn;
 		// Broadcast is performed once per decision by the manager (see StepWorld).
@@ -688,6 +732,28 @@ void ASWAgent::ApplyAction(float Dt)
 
 	Energy -= Burn * Dt;
 	Energy = FMath::Min(Energy, Params.MaxEnergy);
+}
+
+FVector ASWAgent::FleeDirection() const
+{
+	const FSWLookSettings& L = Manager->GetLook();
+	const FVector Loc = GetActorLocation();
+	const float CentreY = SWProc::RiverCenterY(L, Loc.X);
+	const FVector AwayFromRiver(0.f, Loc.Y >= CentreY ? 1.f : -1.f, 0.f);
+	const bool bWet = SWProc::TerrainHeight(L, Loc.X, Loc.Y) <= L.WaterLevel;
+	if (bWet)
+	{
+		// Uphill: central differences over 150 uu (wider than the +-70 uu floor noise's detail), so the
+		// step heads for the nearest rising bank of whichever channel (main or tributary) it stands in.
+		const float H = 150.f;
+		FVector Grad(SWProc::TerrainHeight(L, Loc.X + H, Loc.Y) - SWProc::TerrainHeight(L, Loc.X - H, Loc.Y),
+		             SWProc::TerrainHeight(L, Loc.X, Loc.Y + H) - SWProc::TerrainHeight(L, Loc.X, Loc.Y - H), 0.f);
+		if (Grad.Size() > 1.f) return Grad.GetSafeNormal();
+		return AwayFromRiver;
+	}
+	// Ashore with the danger bit set: away from the nearest Leviathan if one is known, else from the river.
+	if (!Percept.AwayFromLeviathan.IsNearlyZero()) return Percept.AwayFromLeviathan;
+	return AwayFromRiver;
 }
 
 void ASWAgent::PlaceAt(FVector Loc, const FVector& Facing)

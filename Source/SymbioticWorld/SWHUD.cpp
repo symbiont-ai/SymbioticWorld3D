@@ -136,7 +136,7 @@ void ASWHUD::DrawHUD()
 		{
 			DrawSelectionMarker(*Sel);
 			DrawInspector(*M, *Sel, RX, RY, RightW);
-			RY += 403.f + 10.f;
+			RY += 403.f + 14.f * (M->GetNumBanditActions() - SW_NUM_ACTIONS) + 10.f;   // the inspector's height (one more row with flee)
 		}
 	}
 	else
@@ -605,17 +605,25 @@ void ASWHUD::DrawInspector(const ASWWorldManager& M, const ASWAgent& A, float X,
 	const FSWContextualBandit& B = A.GetBandit();
 	const FSWContextualBandit& B0 = A.GetInitialBandit();
 
-	DrawPanel(X, Y, W, 403.f, ColPanel, &C, 28.f);
+	// Predator study: one more Q row when the flee action exists (Settings.bFleeAction).
+	const int32 QRows = M.GetNumBanditActions();
+	DrawPanel(X, Y, W, 403.f + 14.f * (QRows - SW_NUM_ACTIONS), ColPanel, &C, 28.f);
 	float y = Y + 8.f;
 	const float x = X + 10.f;
 	y = DrawLine(x, y, FString::Printf(TEXT("%s  %s"), SWSpeciesName(A.GetSpecies()), *A.GetLabel()), C, 1.25f);
 	y = DrawLine(x, y, FString::Printf(TEXT("gen %d   parent %s   age %.0f / %.0f s"),
 		A.GetGeneration(), A.GetParentId() < 0 ? TEXT("founder") : *FString::Printf(TEXT("#%d"), A.GetParentId()),
 		A.GetAge(), A.GetParams().MaxAge), ColDim);
-	y = DrawLine(x, y, FString::Printf(TEXT("energy %.1f / %.0f   bin %s   decisions %d   crossings %d"),
-		A.GetEnergy(), A.GetParams().MaxEnergy,
-		A.GetCurrentContext() == 0 ? TEXT("LOW") : (A.GetCurrentContext() == 1 ? TEXT("MID") : TEXT("HIGH")),
-		A.GetDecisionCount(), A.GetRiverCrossings()), ColText);
+	{
+		// The context is the energy bin, plus "wet" / "danger" with the predator study's perception ladder.
+		const int32 Ctx = A.GetCurrentContext();
+		const int32 EBin = Ctx % SW_NUM_ENERGY_BINS;
+		const int32 Block = Ctx / SW_NUM_ENERGY_BINS;
+		const FString BinText = FString(EBin == 0 ? TEXT("LOW") : (EBin == 1 ? TEXT("MID") : TEXT("HIGH")))
+			+ ((Block & 1) ? TEXT(" wet") : TEXT("")) + ((Block & 2) ? TEXT(" danger") : TEXT(""));
+		y = DrawLine(x, y, FString::Printf(TEXT("energy %.1f / %.0f   bin %s   decisions %d   crossings %d"),
+			A.GetEnergy(), A.GetParams().MaxEnergy, *BinText, A.GetDecisionCount(), A.GetRiverCrossings()), ColText);
+	}
 	y = DrawLine(x, y, FString::Printf(TEXT("action %s%s   last reward %+.3f   trace X %.2f  Y %.2f"),
 		SWActionName(A.GetCurrentAction()), A.WasLastExplored() ? TEXT(" (explore)") : TEXT(""), A.GetLastReward(),
 		A.GetLocalTraceX(), A.GetLocalTraceY()), ColText);
@@ -638,15 +646,18 @@ void ASWHUD::DrawInspector(const ASWWorldManager& M, const ASWAgent& A, float X,
 	y = DrawLine(x, y, TEXT("LEARNED POLICY  Q[bin][action]   initial -> now"), ColDim);
 	y = DrawLine(x, y, TEXT("  action     LOW            MID            HIGH"), ColDim);
 	const int32 Cur = A.GetCurrentContext();
+	// The three energy bins of the CURRENT perception block (dry / wet / danger / wet + danger); with the
+	// default settings that is the whole table, as before.
+	const int32 BlockBase = (Cur / SW_NUM_ENERGY_BINS) * SW_NUM_ENERGY_BINS;
 	const uint32 Mask = A.GetLastFeasibleMask();
 	const ESWAction GreedyNow = B.Greedy(Cur, Mask);
 	auto Tidy = [](float V) { return FMath::Abs(V) < 0.005f ? 0.f : V; };
-	for (int32 Act = 0; Act < SW_NUM_ACTIONS; ++Act)
+	for (int32 Act = 0; Act < QRows; ++Act)
 	{
 		const ESWAction E = static_cast<ESWAction>(Act);
 		const bool bFeasible = FSWContextualBandit::IsFeasible(Mask, E);
 		FString Row = FString::Printf(TEXT("%s %-9s"), bFeasible ? TEXT(" ") : TEXT("x"), SWActionName(E));
-		for (int32 Bin = 0; Bin < SW_NUM_ENERGY_BINS; ++Bin)
+		for (int32 Bin = BlockBase; Bin < BlockBase + SW_NUM_ENERGY_BINS; ++Bin)
 		{
 			const float V0 = Tidy(B0.Value(Bin, E));
 			const float V1 = Tidy(B.Value(Bin, E));

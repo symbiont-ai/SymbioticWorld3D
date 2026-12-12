@@ -4,6 +4,7 @@
 #include "GameFramework/Actor.h"
 #include "SWTypes.h"
 #include "SWLogger.h"
+#include "SWStudyLog.h"
 #include "SWTraceField.h"
 #include "SWPolicyClient.h"
 #include "HAL/PlatformTime.h"   // GetCaptionAgeSeconds(): the caption is timed on the wall clock
@@ -50,7 +51,7 @@ struct FSWSpeciesStats
 	float MeanGeneration = 0.f;
 	int32 MaxGeneration = 0;
 	float MeanEnergy = 0.f;
-	int32 ActionCounts[SW_NUM_ACTIONS] = {0};
+	int32 ActionCounts[SW_NUM_BANDIT_ACTIONS] = {0};   // indexed by ESWAction; Flee (7) stays 0 unless Settings.bFleeAction
 };
 
 // Owns the whole simulation: seeded RNG, agents, resource patches, logical
@@ -121,6 +122,21 @@ public:
 	const FSWRunSettings& GetSettings() const { return Settings; }
 	float GetSimTime() const { return SimTime; }
 	void BuildPercept(const ASWAgent* Agent, FSWPercept& Out) const;
+	// ---- Predator study (docs/PREDATOR_STUDY.md) ----
+	// Bandit table shape for organisms born now: 3 / 6 / 12 contexts by Settings.PerceptionLevel, 7 or 8
+	// actions by Settings.bFleeAction. The defaults (3 x 7) are the table every run has always had.
+	int32 GetNumContexts() const;
+	int32 GetNumPerceptBlocks() const { return GetNumContexts() / SW_NUM_ENERGY_BINS; }
+	int32 GetNumBanditActions() const { return Settings.bFleeAction ? SW_NUM_BANDIT_ACTIONS : SW_NUM_ACTIONS; }
+	// energy bin + 3 * in_water + 6 * danger, by Settings.PerceptionLevel; sets P.bDangerPerceived. The only
+	// draw is the null-bit control's coin (Settings.bDangerNullBit), from NullBitRng, never from Rng.
+	int32 ComputeContext(FSWPercept& P);
+	// In the water the Leviathan hunts: its strike's water test (LeviathanWaterMargin included) and the
+	// main-channel band its hunt is limited to (2.5 x RiverWidth from the centreline).
+	bool IsInHuntedWater(const FVector& Loc) const;
+	// Horizontal distance to the nearest Leviathan (FLT_MAX if none); OutAway = unit vector away from it.
+	float NearestLeviathanDist(const FVector& Loc, FVector* OutAway = nullptr) const;
+	int32 GetDeathsCull() const { return DeathsCull; }
 	float TakeFromPatch(ASWResourcePatch* Patch, float Amount);
 	// Trace fields (spec §7). Deposit returns the "useful interaction" score in [0,1].
 	float DepositTraceX(const ASWAgent* Agent, float Amount);
@@ -211,6 +227,16 @@ protected:
 
 	FSWSpeciesStats LumenStats, TectonStats;
 	FSWRunLogger Logger;
+	// Predator study state. Both streams are seeded from Settings.Seed at StartRun and drawn from only
+	// while their switch is on (CullMode, bDangerNullBit), so the simulation stream Rng never sees them.
+	FSWStudyLogger Study;
+	FRandomStream CullRng;
+	FRandomStream NullBitRng;
+	float CullClock = 0.f;          // logical s the culler has been active (not paused) this run
+	float NextCullAt = -1.f;        // on CullClock; -1 = not scheduled yet
+	int32 CullDebt = 0;             // scheduled kills that found nobody eligible yet (bCullCarryOver)
+	int32 DeathsCull = 0;
+	float StudyLogTimer = 0.f;
 	FSWTraceField TraceX, TraceY;
 	TArray<int32> PopHistory;   // total population sampled every RecomputeStats (0.5 s), last 60 samples
 
@@ -223,7 +249,18 @@ protected:
 	void SpawnLeviathans();
 	// Advances every leviathan and reaps the organisms they took (cause "predation").
 	void LeviathanStep(float Dt);
-	ASWAgent* SpawnAgent(ESWSpecies Species, const FSWGenome& Genome, const FVector& Loc, int32 ParentId, int32 Generation, float Energy);
+	// Predator study: the mortality-matched culler (Settings.CullMode), after LeviathanStep.
+	void CullStep(float Dt);
+	// Removes a predation or cull victim: the one death path for both, so their accounting matches.
+	// Killer = Leviathan index, -1 for the culler. bPredation adds the kill-feed/plume event.
+	void ReapAgent(ASWAgent* V, const TCHAR* Cause, int32 Killer, bool bPredation);
+	// Study logs (Settings.bStudyLogs): exposure / channel / leviathans rows every StudyLogInterval.
+	void StudyLogTick(float Dt);
+	// Group geometry of organism A among the in-water organisms (StudyGroupRadius); A need not be in the list.
+	FSWGroupInfo ComputeGroup(const ASWAgent* A, const TArray<const ASWAgent*>& InWater) const;
+	void CollectInWater(TArray<const ASWAgent*>& Out) const;
+	ASWAgent* SpawnAgent(ESWSpecies Species, const FSWGenome& Genome, const FVector& Loc, int32 ParentId, int32 Generation, float Energy,
+	                     const ASWAgent* Parent = nullptr);   // Parent: births only (Lamarckian inheritance reads its Q)
 	FSWGenome MakeFounderGenome();
 	FSWGenome MakeChildGenome(const FSWGenome& Parent);
 	void ClearWorld();
